@@ -43,6 +43,7 @@ extern int g_interval;
 extern int g_interactive;
 extern int g_keys;
 extern int g_nav;
+extern int g_global_keys;
 extern double g_zoom;
 extern double g_render_scale;
 extern int g_throttle_raf;

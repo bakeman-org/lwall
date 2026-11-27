@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "global_keys.h"
+
 int g_verbose = 0;
 const char *g_cmd = "btop";
 int g_font_size = 12;
@@ -15,6 +17,7 @@ int g_interval = 1000 / 30;  // 30fps: browser-smooth, sustainable for wallpaper
 int g_interactive = 1;
 int g_keys = 0;             // --keys: forward keyboard events to the web page
 int g_nav = 1;              // --no-nav: disable browser-style back/forward
+int g_global_keys = 0;      // --global-keys: libevdev global hotkey capture
 double g_zoom = 1.0;
 double g_render_scale = 0.75; // 0.75 = 75% native (good CPU savings, minor blur)
 int g_throttle_raf = 1;      // ON: gate page rAF to wallpaper fps (big CPU win)
@@ -61,6 +64,9 @@ static void usage(void) {
       "      --no-throttle-raf Disable rAF throttling (unthrottled 60fps page anim)\n"
       "      --no-nav          Disable browser-style back/forward navigation\n"
       "                       (Alt+Left/Right or mouse buttons 8/9)\n"
+      "      --global-keys     Capture global keys via libevdev (Alt+Left/Right,\n"
+      "                       Ctrl+R, F5, Esc). Needs read access to\n"
+      "                       /dev/input/event* (add user to `input` group)\n"
       "  -V, --verbose        Verbose logs: config, input, HTTP, snapshots,\n"
       "                       page errors and WebGL diagnostics\n"
       "                       (also enabled by LWALL_VERBOSE=1)\n"
@@ -201,6 +207,8 @@ int main(int argc, char **argv) {
       g_keys = 1;
     } else if (!strcmp(argv[i], "--no-nav")) {
       g_nav = 0;
+    } else if (!strcmp(argv[i], "--global-keys")) {
+      g_global_keys = 1;
     } else if (!strcmp(argv[i], "-V") || !strcmp(argv[i], "--verbose")) {
       g_verbose = 1;
     } else {
@@ -219,6 +227,10 @@ int main(int argc, char **argv) {
   }
   g_plugin = lwall_plugin_for_file(script);
   fprintf(stderr, "lwall: plugin '%s' (%s)\n", script, g_plugin->name);
+
+  if (g_global_keys && global_keys_init() != 0) {
+    fprintf(stderr, "lwall: global keys init failed\n");
+  }
 
   if (wl_probe() == 0) {
     g_backend = BK_WAYLAND;

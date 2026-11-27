@@ -309,9 +309,19 @@ static void on_load(WebKitWebView *v, WebKitLoadEvent ev, gpointer data) {
   (void)data;
   const char *uri = webkit_web_view_get_uri(v);
   LW_VLOG("lwall[web]: load event %d uri=%s\n", ev, uri ? uri : "-");
+  // A new navigation invalidates any snapshot still in flight — otherwise the
+  // previous snapshot's pending callback keeps `busy` set and the wallpaper
+  // stays on the old page until the watchdog fires.
+  if (ev == WEBKIT_LOAD_STARTED || ev == WEBKIT_LOAD_FINISHED) {
+    if (snapshot_watchdog) {
+      g_source_remove(snapshot_watchdog);
+      snapshot_watchdog = 0;
+    }
+    busy = 0;
+    page_dirty = 1;
+  }
   if (ev == WEBKIT_LOAD_FINISHED) {
     loaded = 1;
-    page_dirty = 1;  // ensure first frame is captured
     fprintf(stderr, "lwall[web]: page loaded %s\n", uri ? uri : "-");
     if (!audio_gesture_done)
       g_timeout_add(1500, inject_audio_gesture, NULL);
@@ -361,6 +371,8 @@ static void shot_done(GObject *src, GAsyncResult *res, gpointer data) {
     if (pending) cairo_surface_destroy(pending);
     pending = s;
     frame_dirty = 1;
+  } else {
+    page_dirty = 1;  // empty snapshot: ask again instead of freezing
   }
 }
 
@@ -422,27 +434,32 @@ static int web_needs_frame(void) {
   return frame_dirty || (!pending && loaded);
 }
 
+static void web_nav_js(const char *js) {
+  webkit_web_view_evaluate_javascript(WEBKIT_WEB_VIEW(webview), js, -1, NULL,
+                                      "lwall-nav", NULL, NULL, NULL);
+}
+
 static void web_input(const LwallInput *ev) {
   if (!webview || !gtk_widget_get_window(webview)) return;
-  // Browser-like navigation: Alt+Left/Right or mouse buttons 8/9
-  // (works even when a page has no visible prev/next links).
+  // Browser-like navigation via JS history/location — this goes through the
+  // same path a native page would use and doesn't depend on WebKit's
+  // shortcut handling of synthetic key events.
   if (g_nav) {
     if (ev->type == LW_INPUT_KEY_DOWN && (ev->mods & GDK_MOD1_MASK)) {
       if (ev->key == GDK_KEY_Left) {
         LW_VLOG("lwall[web]: nav back\n");
-        webkit_web_view_go_back(WEBKIT_WEB_VIEW(webview));
+        web_nav_js("history.back();");
         return;
       }
       if (ev->key == GDK_KEY_Right) {
         LW_VLOG("lwall[web]: nav forward\n");
-        webkit_web_view_go_forward(WEBKIT_WEB_VIEW(webview));
+        web_nav_js("history.forward();");
         return;
       }
     }
     if (ev->type == LW_INPUT_PRESS && (ev->button == 8 || ev->button == 9)) {
       LW_VLOG("lwall[web]: nav %s\n", ev->button == 8 ? "back" : "forward");
-      if (ev->button == 8) webkit_web_view_go_back(WEBKIT_WEB_VIEW(webview));
-      else webkit_web_view_go_forward(WEBKIT_WEB_VIEW(webview));
+      web_nav_js(ev->button == 8 ? "history.back();" : "history.forward();");
       return;
     }
   }
@@ -451,12 +468,12 @@ static void web_input(const LwallInput *ev) {
     if (ev->key == GDK_KEY_F5 ||
         (ev->key == GDK_KEY_r && (ev->mods & GDK_CONTROL_MASK))) {
       LW_VLOG("lwall[web]: page reload\n");
-      webkit_web_view_reload(WEBKIT_WEB_VIEW(webview));
+      web_nav_js("location.reload();");
       return;
     }
     if (ev->key == GDK_KEY_Escape) {
       LW_VLOG("lwall[web]: page stop\n");
-      webkit_web_view_stop_loading(WEBKIT_WEB_VIEW(webview));
+      web_nav_js("window.stop();");
       return;
     }
   }

@@ -1,8 +1,6 @@
-1. web page test cases
+# this maybe not work as fine
+1. alt + nav
+2. refresh
+3. not very stable to launch instance, quick kill quick new
+4. mem and cpu usage
 
-2. 优化内存和cpu使用
-
-3. 蓝牙声音出现问题，Lofi Engine程序对蓝牙声音的处理有问题，需要优化
-Lofi Engine 输出到本机了，但是我希望输出到蓝牙设备上，需要优化
-
-4. wayland 点击事件处理，wayland点击播放按钮这些都没有生效
