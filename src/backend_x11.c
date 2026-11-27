@@ -30,6 +30,7 @@ gboolean x11_event(GIOChannel *src, GIOCondition cond, gpointer data) {
          (Atom)ev.xclient.data.l[0] ==
              XInternAtom(xdpy, "WM_DELETE_WINDOW", False))) {
       xdestroyed = 1;
+      fprintf(stderr, "lwall[x11]: window destroyed (event %d)\n", ev.type);
       if (loop) g_main_loop_quit(loop);
       return FALSE;
     }
@@ -80,6 +81,7 @@ void x11_frame(void) {
   cairo_destroy(cr);
   XPutImage(xdpy, xpix[xcur], xgc, ximg, 0, xcur * buf_h, 0, 0, buf_w, buf_h);
   XCopyArea(xdpy, xpix[xcur], xwin, xgc, 0, 0, buf_w, buf_h, 0, 0);
+  LW_VLOG("lwall[x11]: commit frame via pixmap %d\n", xcur);
   xcur ^= 1;
 }
 
@@ -110,6 +112,8 @@ int x11_setup(void) {
   }
   buf_w = w;
   buf_h = h;
+  LW_VLOG("lwall[x11]: display=%s screen=%d window=%dx%d+%d+%d depth=%d\n",
+          XDisplayName(NULL), xscr, w, h, x, y, DefaultDepth(xdpy, xscr));
 
   XSetWindowAttributes swa;
   memset(&swa, 0, sizeof(swa));
@@ -152,6 +156,8 @@ int x11_buffers(void) {
   }
   buf_stride = buf_w * 4;
   size_t size = (size_t)buf_stride * buf_h * 2;
+  LW_VLOG("lwall[x11]: pixmaps 2x %dx%d stride=%d bytes=%zu\n", buf_w, buf_h,
+          buf_stride, size);
   xdata = malloc(size);
   if (!xdata) { perror("malloc"); return -1; }
   memset(xdata, 0, size);

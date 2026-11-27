@@ -116,7 +116,10 @@ static double ptr_x, ptr_y;
 static void buf_release(void *data, struct wl_buffer *b) {
   (void)data;
   for (int i = 0; i < 2; i++)
-    if (bufs[i] == b) buf_free[i] = 1;
+    if (bufs[i] == b) {
+      buf_free[i] = 1;
+      LW_VLOG("lwall[wayland]: buffer %d released\n", i);
+    }
 }
 static const struct wl_buffer_listener buf_listener = {buf_release};
 
@@ -130,10 +133,12 @@ static void lsurf_configure(void *data, struct zwlr_layer_surface_v1 *s,
     buf_h = h;
   }
   configured = 1;
+  LW_VLOG("lwall[wayland]: layer surface configured (%ux%u)\n", w, h);
 }
 
 static void lsurf_closed(void *data, struct zwlr_layer_surface_v1 *s) {
   (void)data; (void)s;
+  fprintf(stderr, "lwall[wayland]: layer surface closed\n");
   if (loop) g_main_loop_quit(loop);
 }
 static const struct zwlr_layer_surface_v1_listener lsurf_listener = {
@@ -170,6 +175,7 @@ static const struct wl_interface zwlr_layer_surface_v1_interface = {
 static void reg_global(void *data, struct wl_registry *r, uint32_t name,
                        const char *iface, uint32_t ver) {
   (void)data;
+  LW_VLOG("lwall[wayland]: global %u %s v%u\n", name, iface, ver);
   if (!strcmp(iface, "wl_compositor"))
     compositor = wl_registry_bind(r, name, &wl_compositor_interface,
                                   ver < 5 ? ver : 5);
@@ -313,6 +319,8 @@ static void wl_input_init(void) {
   if (wpointer) wl_pointer_add_listener(wpointer, &ptr_listener, NULL);
   wkeyboard = wl_seat_get_keyboard(seat);
   if (wkeyboard) wl_keyboard_add_listener(wkeyboard, &kbd_listener, NULL);
+  LW_VLOG("lwall[wayland]: input listeners pointer=%d keyboard=%d\n",
+          wpointer != NULL, wkeyboard != NULL);
 }
 
 void wl_cleanup(void) {
@@ -338,15 +346,22 @@ void wl_cleanup(void) {
 
 int wl_probe(void) {
   dpy = wl_display_connect(NULL);
-  if (!dpy) return -1;
+  if (!dpy) {
+    LW_VLOG("lwall[wayland]: no Wayland display\n");
+    return -1;
+  }
   registry = wl_display_get_registry(dpy);
   wl_registry_add_listener(registry, &reg_listener, NULL);
   wl_display_dispatch(dpy);
   wl_display_roundtrip(dpy);
   if (!compositor || !shm || !lshell) {
+    LW_VLOG("lwall[wayland]: missing globals compositor=%d shm=%d "
+            "layer_shell=%d\n", compositor != NULL, shm != NULL,
+            lshell != NULL);
     wl_cleanup();
     return -1;
   }
+  LW_VLOG("lwall[wayland]: display connected\n");
   return 0;
 }
 
@@ -369,6 +384,8 @@ int wl_setup(void) {
   // goes to real windows (st, browser) — safer default.
   int want_kb = g_interactive &&
       (g_keys || g_layer == LAYER_TOP || g_layer == LAYER_OVERLAY);
+  LW_VLOG("lwall[wayland]: surface geometry %dx%d+%d+%d keyboard=%d\n",
+          g_w, g_h, g_x, g_y, want_kb);
   zwlr_layer_surface_v1_set_keyboard_interactivity(lsurf, want_kb);
   zwlr_layer_surface_v1_add_listener(lsurf, &lsurf_listener, NULL);
   wl_surface_commit(surf);
@@ -392,6 +409,8 @@ int wl_buffers(void) {
     return -1;
   }
   shm_fd = fd;
+  LW_VLOG("lwall[wayland]: shm %zux%u stride=%d bytes=%zu fd=%d\n",
+          (size_t)buf_w, (unsigned)buf_h, buf_stride, size, fd);
   pool = wl_shm_create_pool(shm, shm_fd, size);
   for (int i = 0; i < 2; i++) {
     bufs[i] = wl_shm_pool_create_buffer(pool, i * buf_stride * buf_h, buf_w,
@@ -410,8 +429,12 @@ void wl_frame(void) {
   int idx = -1;
   for (int i = 0; i < 2; i++)
     if (buf_free[i]) { idx = i; break; }
-  if (idx < 0) return;
+  if (idx < 0) {
+    LW_VLOG("lwall[wayland]: no free buffer, dropping frame\n");
+    return;
+  }
   buf_free[idx] = 0;
+  LW_VLOG("lwall[wayland]: commit frame via buffer %d\n", idx);
   cairo_t *cr = cairo_create(csurf[idx]);
   if (g_plugin) g_plugin->render(cr);
   cairo_destroy(cr);
@@ -427,6 +450,7 @@ int wl_fd(void) { return wl_display_get_fd(dpy); }
 gboolean wl_event(GIOChannel *src, GIOCondition cond, gpointer data) {
   (void)src; (void)data;
   if (cond & (G_IO_ERR | G_IO_HUP)) {
+    fprintf(stderr, "lwall[wayland]: display disconnected (cond=0x%x)\n", cond);
     if (loop) g_main_loop_quit(loop);
     return FALSE;
   }

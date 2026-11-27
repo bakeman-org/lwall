@@ -4,6 +4,10 @@
 #include <cairo.h>
 #include <glib.h>
 #include <stdint.h>
+#include <stdio.h>
+
+extern int g_verbose;
+#define LW_VLOG(...) do { if (g_verbose) fprintf(stderr, __VA_ARGS__); } while (0)
 
 #define LAYER_BG 0
 #define LAYER_BOTTOM 1

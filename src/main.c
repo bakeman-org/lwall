@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+int g_verbose = 0;
 const char *g_cmd = "btop";
 int g_font_size = 12;
 int g_w = 0, g_h = 0, g_x = 0, g_y = 0;
@@ -19,6 +20,20 @@ int g_throttle_raf = 1;      // ON: gate page rAF to wallpaper fps (big CPU win)
 int buf_w, buf_h, buf_stride;
 cairo_surface_t *csurf[2];
 GMainLoop *loop;
+
+static int env_enabled(const char *name) {
+  const char *v = getenv(name);
+  return v && *v && strcmp(v, "0") != 0 && g_ascii_strcasecmp(v, "false") != 0;
+}
+
+static const char *layer_name(int layer) {
+  switch (layer) {
+    case LAYER_BG: return "background";
+    case LAYER_BOTTOM: return "bottom";
+    case LAYER_TOP: return "top";
+    default: return "overlay";
+  }
+}
 
 static void usage(void) {
   fputs(
@@ -43,6 +58,9 @@ static void usage(void) {
       "      --keys            Forward keyboard events to the web page\n"
       "                       (space, arrows, etc. e.g. to trigger playback)\n"
       "      --no-throttle-raf Disable rAF throttling (unthrottled 60fps page anim)\n"
+      "  -V, --verbose        Verbose logs: config, input, HTTP, snapshots,\n"
+      "                       page errors and WebGL diagnostics\n"
+      "                       (also enabled by LWALL_VERBOSE=1)\n"
       "  -h, --help           Show this help and exit\n"
       "  -v, --version        Show version and exit\n"
       "\n"
@@ -96,12 +114,28 @@ static gboolean tick(gpointer data) {
     x11_frame();
     x11_flush();
   }
+  static gint64 stat_start, stat_frames;
+  stat_frames++;
+  if (g_verbose) {
+    gint64 now = g_get_monotonic_time();
+    if (!stat_start) stat_start = now;
+    if (now - stat_start >= 5 * G_USEC_PER_SEC) {
+      LW_VLOG("lwall: %llu frames in %.1fs (%.1f fps, target %d fps)\n",
+              (unsigned long long)stat_frames,
+              (now - stat_start) / (double)G_USEC_PER_SEC,
+              stat_frames * (double)G_USEC_PER_SEC / (now - stat_start),
+              1000 / g_interval);
+      stat_start = now;
+      stat_frames = 0;
+    }
+  }
   return TRUE;
 }
 
 int main(int argc, char **argv) {
   const char *script = "demo.html";
   setlocale(LC_ALL, "");
+  g_verbose = env_enabled("LWALL_VERBOSE");
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
       usage();
@@ -162,11 +196,22 @@ int main(int argc, char **argv) {
       g_throttle_raf = 0;
     } else if (!strcmp(argv[i], "--keys")) {
       g_keys = 1;
+    } else if (!strcmp(argv[i], "-V") || !strcmp(argv[i], "--verbose")) {
+      g_verbose = 1;
     } else {
       fprintf(stderr, "lwall: unknown option '%s' (try --help)\n", argv[i]);
     }
   }
 
+  if (g_verbose) {
+    LW_VLOG("lwall: verbose logging enabled\n");
+    LW_VLOG("lwall: options script=%s font=%d geometry=%dx%d+%d+%d "
+            "layer=%s fps=%d interval=%dms zoom=%.2f render_scale=%.2f "
+            "throttle_raf=%d keys=%d interactive=%d\n",
+            script, g_font_size, g_w, g_h, g_x, g_y, layer_name(g_layer),
+            1000 / g_interval, g_interval, g_zoom, g_render_scale,
+            g_throttle_raf, g_keys, g_interactive);
+  }
   g_plugin = lwall_plugin_for_file(script);
   fprintf(stderr, "lwall: plugin '%s' (%s)\n", script, g_plugin->name);
 
@@ -195,6 +240,7 @@ int main(int argc, char **argv) {
   }
 
   int fd = g_backend == BK_WAYLAND ? wl_fd() : x11_fd();
+  LW_VLOG("lwall: watching backend fd=%d\n", fd);
   GIOChannel *ch = g_io_channel_unix_new(fd);
   g_io_add_watch(ch, G_IO_IN | G_IO_ERR | G_IO_HUP,
                  g_backend == BK_WAYLAND ? wl_event : x11_event, NULL);
@@ -220,8 +266,10 @@ int main(int argc, char **argv) {
   }
 
   tick(NULL);
+  LW_VLOG("lwall: event loop started\n");
   g_main_loop_run(loop);
 
+  LW_VLOG("lwall: shutting down\n");
   if (g_plugin->shutdown) g_plugin->shutdown();
   for (int i = 0; i < 2; i++)
     if (csurf[i]) cairo_surface_destroy(csurf[i]);

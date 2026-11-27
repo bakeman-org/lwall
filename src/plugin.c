@@ -16,8 +16,11 @@ const LwallPlugin *lwall_plugin_for_file(const char *path) {
 void lwall_dispatch_input(const LwallInput *ev) {
   static int debug = -1;
   if (debug < 0) debug = getenv("LWALL_INPUT_DEBUG") != NULL;
-  if (debug)
-    fprintf(stderr, "lwall[input] type=%d x=%.1f y=%.1f button=%d key=0x%x\n",
-            ev->type, ev->x, ev->y, ev->button, ev->key);
+  if (g_verbose || debug)
+    fprintf(stderr,
+            "lwall[input] type=%d x=%.1f y=%.1f button=%d key=0x%x "
+            "dx=%.1f dy=%.1f mods=0x%x\n",
+            ev->type, ev->x, ev->y, ev->button, ev->key, ev->dx, ev->dy,
+            ev->mods);
   if (g_plugin && g_plugin->input) g_plugin->input(ev);
 }

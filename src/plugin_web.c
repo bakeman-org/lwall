@@ -11,19 +11,19 @@
 #include <jsc/jsc.h>
 #include <libsoup/soup.h>
 #include <stdio.h>
-#include <string.h>
 
 static GtkWidget *webwin;
 static GtkWidget *webview;
 static cairo_surface_t *pending;
 static int busy, loaded, frame_dirty;
-static int render_w, render_h;
 static SoupServer *http_server;
 static char *www_root;
 static guint poll_source;
+static guint snapshot_watchdog;
 static int audio_gesture_done;
 static int page_dirty;
 static GdkDevice *input_pointer, *input_keyboard;
+static gint64 snapshot_start;
 
 static const char *AUDIO_UNLOCK_JS =
     "(function(){"
@@ -42,9 +42,8 @@ static const char *AUDIO_UNLOCK_JS =
     "document.addEventListener('keydown',unlock,true);"
     "})();";
 
-// TEMP diagnostic: record page errors + console.error into __lwallLogs so
-// web_init's delayed probe can dump them. Remove once PixiJS black screen
-// is fixed.
+// Verbose diagnostics: record page errors + console.error into __lwallLogs
+// so the delayed probe can dump them. Injected only with --verbose.
 static const char *DIAG_HOOK_JS =
     "(function(){"
     "window.__lwallLogs=[];"
@@ -61,9 +60,11 @@ static const char *DIAG_HOOK_JS =
     "})();";
 
 // Damage detection (snapshot path only): DOM mutations, canvas draws, CSS
-// animations, and rAF. rAF signals are inherent to the snapshot model —
-// canvas-driven pages continuously change, so dirty must fire. armAnim
-// self-stops when no CSS animations exist (zero cost on static pages).
+// animations, scrolling, and rAF. Scrolling does not mutate the DOM, but the
+// wallpaper must repaint for the page to feel like a normal browser viewport.
+// rAF signals are inherent to the snapshot model — canvas-driven pages
+// continuously change, so dirty must fire. armAnim self-stops when no CSS
+// animations exist (zero cost on static pages).
 static const char *DAMAGE_JS =
     "(function(){"
     "function dirty(){"
@@ -99,6 +100,7 @@ static const char *DAMAGE_JS =
     "return c;}"
     ";"
     "document.addEventListener('click',function(){armAnim();},true);"
+    "document.addEventListener('scroll',function(){dirty();armAnim();},true);"
     "armAnim();"
     "})();";
 
@@ -159,6 +161,7 @@ static void serve_file(SoupServer *server, SoupServerMessage *msg,
   const char *rel = decoded ? decoded : path;
   while (*rel == '/') rel++;
   if (!*rel) rel = "index.html";
+  LW_VLOG("lwall[web]: %s %s\n", method, rel);
   char *full = g_build_filename(www_root, rel, NULL);
   char *canonical = g_canonicalize_filename(full, NULL);
   g_free(full);
@@ -167,6 +170,11 @@ static void serve_file(SoupServer *server, SoupServerMessage *msg,
     g_free(canonical);
     g_free(decoded);
     return;
+  }
+  if (g_file_test(canonical, G_FILE_TEST_IS_DIR)) {
+    char *idx = g_build_filename(canonical, "index.html", NULL);
+    g_free(canonical);
+    canonical = idx;
   }
   char *content = NULL;
   gsize len = 0;
@@ -179,9 +187,10 @@ static void serve_file(SoupServer *server, SoupServerMessage *msg,
     g_free(decoded);
     return;
   }
-  soup_server_message_set_response(msg, mime_for(canonical), SOUP_MEMORY_TAKE,
-                                   content, len);
+  const char *mime = mime_for(canonical);
+  soup_server_message_set_response(msg, mime, SOUP_MEMORY_TAKE, content, len);
   soup_server_message_set_status(msg, SOUP_STATUS_OK, NULL);
+  LW_VLOG("lwall[web]: 200 %s (%zu bytes, %s)\n", rel, len, mime);
   g_free(canonical);
   g_free(decoded);
 }
@@ -199,6 +208,7 @@ static char *start_http_server(const char *entry) {
   soup_server_add_handler(http_server, NULL, serve_file, NULL, NULL);
   GSList *uris = soup_server_get_uris(http_server);
   if (!uris) return NULL;
+  LW_VLOG("lwall[web]: listening on port %d\n", g_uri_get_port(uris->data));
   return g_strdup_printf("http://127.0.0.1:%d/%s",
                          g_uri_get_port(uris->data), entry);
 }
@@ -231,11 +241,12 @@ static gboolean inject_audio_gesture(gpointer data) {
 static void on_dirty(WebKitUserContentManager *ucm, WebKitJavascriptResult *r,
                      gpointer data) {
   (void)ucm; (void)r; (void)data;
+  LW_VLOG("lwall[web]: damage signal\n");
   page_dirty = 1;
 }
 
-// TEMP diagnostic probe: dump page logs, canvas list, and the WebGL backend
-// WebKit selected. Remove once PixiJS black screen is fixed.
+// Verbose diagnostics: dump page logs, canvas list, and the WebGL backend
+// WebKit selected (used to debug WebGL/PixiJS black screens).
 static void diag_report(GObject *src, GAsyncResult *res, gpointer data) {
   (void)data;
   GError *err = NULL;
@@ -273,15 +284,28 @@ static gboolean diag_probe(gpointer data) {
 }
 
 static void on_load(WebKitWebView *v, WebKitLoadEvent ev, gpointer data) {
-  (void)v; (void)data;
+  (void)data;
+  const char *uri = webkit_web_view_get_uri(v);
+  LW_VLOG("lwall[web]: load event %d uri=%s\n", ev, uri ? uri : "-");
   if (ev == WEBKIT_LOAD_FINISHED) {
     loaded = 1;
     page_dirty = 1;  // ensure first frame is captured
+    fprintf(stderr, "lwall[web]: page loaded %s\n", uri ? uri : "-");
     if (!audio_gesture_done)
       g_timeout_add(1500, inject_audio_gesture, NULL);
-    g_timeout_add(8000, diag_probe, NULL);   // TEMP diagnostic
-    g_timeout_add(25000, diag_probe, NULL);  // TEMP diagnostic (post-click)
+    if (g_verbose) {
+      g_timeout_add(8000, diag_probe, NULL);
+      g_timeout_add(25000, diag_probe, NULL);
+    }
   }
+}
+
+static gboolean on_load_failed(WebKitWebView *v, WebKitLoadEvent ev,
+                               const char *uri, GError *err, gpointer data) {
+  (void)v; (void)ev; (void)data;
+  fprintf(stderr, "lwall[web]: load failed %s: %s\n", uri,
+          err ? err->message : "?");
+  return FALSE;
 }
 
 static void shot_done(GObject *src, GAsyncResult *res, gpointer data) {
@@ -289,13 +313,22 @@ static void shot_done(GObject *src, GAsyncResult *res, gpointer data) {
   GError *err = NULL;
   cairo_surface_t *s = webkit_web_view_get_snapshot_finish(
       WEBKIT_WEB_VIEW(src), res, &err);
+  int elapsed = snapshot_start
+                    ? (g_get_monotonic_time() - snapshot_start) / 1000
+                    : 0;
   busy = 0;
+  if (snapshot_watchdog) {
+    g_source_remove(snapshot_watchdog);
+    snapshot_watchdog = 0;
+  }
   if (err) {
-    fprintf(stderr, "lwall[web]: snapshot: %s\n", err->message);
+    fprintf(stderr, "lwall[web]: snapshot (%dms): %s\n", elapsed, err->message);
     g_error_free(err);
+    page_dirty = 1;  // retry on the next poll instead of going dark
     return;
   }
   if (s) {
+    LW_VLOG("lwall[web]: snapshot took %dms\n", elapsed);
     static int logged = 0;
     if (!logged) {
       fprintf(stderr, "lwall[web]: snapshot %dx%d (surface %dx%d)\n",
@@ -313,11 +346,25 @@ static void shot_done(GObject *src, GAsyncResult *res, gpointer data) {
 // snapshot when page_dirty is set — which now only happens on actual
 // DOM mutations, canvas draws, or CSS animation ticks (500ms), NOT on every
 // rAF frame.
+static gboolean snapshot_timeout(gpointer data) {
+  (void)data;
+  snapshot_watchdog = 0;
+  if (busy) {
+    fprintf(stderr, "lwall[web]: snapshot timeout, retrying\n");
+    busy = 0;
+    page_dirty = 1;
+  }
+  return FALSE;
+}
+
 static gboolean poll_snapshot(gpointer data) {
   (void)data;
   if (webview && loaded && !busy && page_dirty) {
     page_dirty = 0;
     busy = 1;
+    snapshot_start = g_get_monotonic_time();
+    LW_VLOG("lwall[web]: requesting snapshot\n");
+    snapshot_watchdog = g_timeout_add_seconds(5, snapshot_timeout, NULL);
     webkit_web_view_get_snapshot(
         WEBKIT_WEB_VIEW(webview), WEBKIT_SNAPSHOT_REGION_VISIBLE,
         WEBKIT_SNAPSHOT_OPTIONS_NONE, NULL, shot_done, NULL);
@@ -449,11 +496,13 @@ static int web_init(const char *path) {
                                   WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
                                   WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
                                   NULL, NULL));
-  webkit_user_content_manager_add_script(
-      ucm, webkit_user_script_new(DIAG_HOOK_JS,
-                                  WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
-                                  WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
-                                  NULL, NULL));
+  if (g_verbose) {
+    webkit_user_content_manager_add_script(
+        ucm, webkit_user_script_new(DIAG_HOOK_JS,
+                                    WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+                                    WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
+                                    NULL, NULL));
+  }
   webkit_user_content_manager_add_script(
       ucm, webkit_user_script_new(DAMAGE_JS,
                                   WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
@@ -485,6 +534,8 @@ static int web_init(const char *path) {
   }
   g_signal_connect(ucm, "script-message-received::lwallDirty",
                    G_CALLBACK(on_dirty), NULL);
+  LW_VLOG("lwall[web]: scripts diagnostics=%d raf_throttle=%d zoom=%.2f\n",
+          g_verbose, g_throttle_raf, g_zoom);
   webview = webkit_web_view_new_with_user_content_manager(ucm);
   g_object_unref(ucm);
 
@@ -509,8 +560,8 @@ static int web_init(const char *path) {
   int vw = (int)(buf_w * rs), vh = (int)(buf_h * rs);
   if (vw < 1) vw = 1;
   if (vh < 1) vh = 1;
-  render_w = vw;
-  render_h = vh;
+  LW_VLOG("lwall[web]: render %dx%d from surface %dx%d scale=%.2f\n", vw, vh,
+          buf_w, buf_h, rs);
   gtk_widget_set_size_request(webview, vw, vh);
   gtk_container_add(GTK_CONTAINER(webwin), webview);
   GdkDisplay *disp = gtk_widget_get_display(webview);
@@ -520,6 +571,7 @@ static int web_init(const char *path) {
     input_keyboard = gdk_seat_get_keyboard(gseat);
   }
   g_signal_connect(webview, "load-changed", G_CALLBACK(on_load), NULL);
+  g_signal_connect(webview, "load-failed", G_CALLBACK(on_load_failed), NULL);
   poll_source = g_timeout_add(g_interval, poll_snapshot, NULL);
   gtk_widget_show_all(webwin);
   fprintf(stderr, "lwall[web]: loading %s (render %dx%d%s%s)\n", uri, vw, vh,
@@ -530,6 +582,7 @@ static int web_init(const char *path) {
 }
 
 static void web_shutdown(void) {
+  LW_VLOG("lwall[web]: shutdown\n");
   if (poll_source) { g_source_remove(poll_source); poll_source = 0; }
   if (pending) cairo_surface_destroy(pending);
   pending = NULL;

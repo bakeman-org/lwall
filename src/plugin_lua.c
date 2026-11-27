@@ -158,6 +158,14 @@ static int lua_init(const char *script) {
     fprintf(stderr, "lwall: %s\n", lua_tostring(L, -1));
     return -1;
   }
+  lua_getglobal(L, "on_frame");
+  int has_frame = lua_isfunction(L, -1);
+  lua_pop(L, 1);
+  lua_getglobal(L, "on_input");
+  int has_input = lua_isfunction(L, -1);
+  lua_pop(L, 1);
+  LW_VLOG("lwall[lua]: loaded %s (on_frame=%d on_input=%d)\n", script,
+          has_frame, has_input);
   return 0;
 }
 
