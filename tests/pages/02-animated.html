@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>animated</title>
+<style>
+  body { margin:0; background:#0a0f1c; color:#cfe0f5;
+         font:15px system-ui,sans-serif; height:100vh; overflow:hidden; }
+  .orb { position:absolute; width:120px; height:120px; border-radius:50%;
+         background:radial-gradient(circle at 30% 30%,#5ee0d0,#2a6bd0);
+         box-shadow:0 0 60px #2a6bd088; animation:float 4s ease-in-out infinite; }
+  @keyframes float { 0%,100%{transform:translate(60px,120px)} 50%{transform:translate(360px,260px)} }
+  .bar { position:absolute; bottom:40px; left:40px; width:300px; height:8px;
+         background:#1a2a44; border-radius:4px; overflow:hidden; }
+  .bar i { display:block; height:100%; width:30%; background:linear-gradient(90deg,#5ee0d0,#7a5ee0);
+           animation:slide 2s linear infinite; }
+  @keyframes slide { from{transform:translateX(-100%)} to{transform:translateX(400%)} }
+  .label { position:absolute; top:24px; left:40px; font-size:13px; color:#7a90aa; }
+</style></head>
+<body>
+  <div class="orb"></div><div class="bar"><i></i></div>
+  <div class="label">CSS animation — frame commits continue</div>
+</body></html>

@@ -1,5 +1,6 @@
 #!/bin/sh
 set -e
-cc -O2 -Wall -o lwall lwall.c \
-  $(pkg-config --cflags glib-2.0 pangocairo wayland-client lua5.4 x11) \
-  $(pkg-config --libs glib-2.0 pangocairo wayland-client lua5.4 x11)
+PKG="glib-2.0 lua5.4 x11 wayland-client xkbcommon gtk+-3.0 webkit2gtk-4.1 libsoup-3.0"
+cc -O2 -Wall -o lwall src/*.c \
+  $(pkg-config --cflags $PKG) \
+  $(pkg-config --libs $PKG) -lXext

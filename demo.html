@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; height: 100%; overflow: hidden;
+  background: linear-gradient(160deg, #070a0f, #101623);
+  color: #dce6f2; font-family: "DejaVu Sans Mono", monospace;
+}
+#app { height: 100%; padding: 2em; display: flex; flex-direction: column; gap: 1.2em; }
+header {
+  display: flex; justify-content: space-between; align-items: center;
+  border: 1px solid #27364a; border-radius: 0.7em; background: #111a26;
+  padding: 0.8em 1.2em;
+}
+.brand { font-size: 1.4em; font-weight: bold; letter-spacing: 0.2em;
+  background: linear-gradient(90deg, #4dd0e1, #b388f8, #ff7eb3);
+  -webkit-background-clip: text; background-clip: text; color: transparent; }
+.clock { color: #4dd0e1; font-size: 1.3em; }
+main { flex: 1; display: flex; gap: 1.2em; min-height: 0; }
+.panel { flex: 1; border: 1px solid #27364a; border-radius: 0.7em;
+  background: #111a26; padding: 1em; border-top: 2px solid #4dd0e1; }
+h2 { margin: 0 0 0.8em; font-size: 0.9em; letter-spacing: 0.15em; color: #4dd0e1; }
+.wave { display: flex; align-items: flex-end; gap: 3px; height: 8em; }
+.wave i { flex: 1; background: linear-gradient(to top, #4dd0e1, #b388f8);
+  border-radius: 2px 2px 0 0; min-height: 3px; }
+.btns { display: flex; gap: 0.6em; flex-wrap: wrap; }
+button { background: #1d2a3a; color: #4dd0e1; border: 1px solid #4dd0e1;
+  border-radius: 0.35em; padding: 0.5em 0.9em; font: inherit; cursor: pointer; }
+button:hover { background: #4dd0e1; color: #071018; }
+button.on { background: #4dd0e1; color: #071018; }
+.note { color: #7b8ba3; font-size: 0.85em; line-height: 1.6; }
+.log { margin-top: 1em; color: #7ee787; font-size: 0.85em; min-height: 3em; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <div class="brand">LWALL</div>
+    <div class="clock" id="clock">--:--:--</div>
+  </header>
+  <main>
+    <section class="panel">
+      <h2>PURE FRONTEND WALLPAPER</h2>
+      <div class="note">
+        This page is plain HTML/CSS/JS. lwall serves it from a local HTTP server
+        and renders it in a real WebKit window on the desktop layer.<br><br>
+        No snapshot loop. No per-frame JS injection. No project-specific hooks.
+        Audio, video, WebAudio, fetch and DOM events work like a normal browser.
+      </div>
+      <div class="btns" style="margin-top:1.2em">
+        <button id="b1">Click me</button>
+        <button id="b2">Toggle</button>
+        <button id="b3">Beep</button>
+      </div>
+      <div class="log" id="log">Interact to see DOM events work.</div>
+    </section>
+    <section class="panel">
+      <h2>LIVE WAVEFORM (CSS + JS animation)</h2>
+      <div class="wave" id="wave"></div>
+    </section>
+  </main>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const wave = $('wave');
+for (let i = 0; i < 64; i++) wave.appendChild(document.createElement('i'));
+const bars = [...wave.children];
+let t = 0;
+setInterval(() => {
+  t += 0.08;
+  bars.forEach((b, i) => {
+    const v = (Math.sin(t + i * 0.18) + Math.sin(t * 1.7 + i * 0.07) + 2) / 4;
+    b.style.height = (6 + v * 92).toFixed(0) + '%';
+  });
+  $('clock').textContent = new Date().toLocaleTimeString();
+}, 80);
+$('b1').onclick = () => { $('log').textContent = 'button clicked at ' + new Date().toLocaleTimeString(); };
+$('b2').onclick = e => { e.target.classList.toggle('on'); $('log').textContent = 'toggle: ' + e.target.classList.contains('on'); };
+$('b3').onclick = () => {
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.connect(g); g.connect(ctx.destination);
+    g.gain.value = 0.15; o.frequency.value = 440;
+    o.start(); o.stop(ctx.currentTime + 0.15);
+    $('log').textContent = 'beep played (AudioContext ' + ctx.state + ')';
+  } catch (e) { $('log').textContent = 'audio error: ' + e; }
+};
+addEventListener('keydown', e => { $('log').textContent = 'key: ' + e.key; });
+</script>
+</body>
+</html>

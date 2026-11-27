@@ -2,4 +2,8 @@ lwall
 *.o
 compile_commands.json
 .cache/
-
+lofi-engine-frontend-dist/
+macos-portfolio-dist/
+pixijs-game-dist/
+rpg-game-dist/
+zola-blog-dist/

@@ -1,0 +1,136 @@
+# lwall — general-purpose data-driven wallpaper engine
+
+lwall renders **any Lua script, HTML file, or frontend build directory** as a
+desktop wallpaper on Wayland (`zwlr_layer_shell`) or X11 (override-redirect
+window). System monitors such as btop/fastfetch are only sample plugins — the
+engine itself is a generic data-view host. Interaction is **on by default**:
+mouse, scroll and keyboard events are forwarded to the plugin, so a web page
+behaves like a small Chromium window pinned to your desktop.
+
+## Build & run
+
+```sh
+./build-lwall.sh
+./lwall --help
+
+# a Vite/React/etc. dist directory (ES modules, fetch, workers, assets)
+./lwall -s lofi-engine-frontend-dist --fps 15
+
+# a single HTML file or Lua script
+./lwall -s demo.html
+./lwall -s plugins/lwall-interactive.lua -l top
+
+# turn interaction off (a wallpaper that never swallows input)
+./lwall -s demo.html --no-interactive
+```
+
+Requires `glib-2.0`, `cairo`, `pangocairo`, `lua5.4`, `x11`, `wayland-client`,
+`xkbcommon`, `gtk+-3.0`, `webkit2gtk-4.1`, `libsoup-3.0`.
+
+## Options
+
+| Option | Meaning |
+| --- | --- |
+| `-s, --script PATH` | `.lua` file, `.html` file, or a web dist directory (default `demo.html`) |
+| `-f, --font SIZE` | Base font size; scales the whole Lua logical canvas by `SIZE/12` |
+| `-g, --geometry WxH+X+Y` | Window geometry (default: fullscreen) |
+| `-l, --layer LAYER` | `background`, `bottom`, `top`, `overlay` (default `background`) |
+| `-i, --interactive` | Enable mouse/keyboard forwarding (default) |
+| `--no-interactive` | Disable input forwarding |
+| `--fps N` | Frame rate 1–60 (default 12) |
+
+`-l top` puts the layer above normal windows; `overlay` puts it above
+fullscreen windows too. On X11 these map to raising / lowering the window.
+
+## Web dist directories
+
+When `-s` points to a directory, lwall starts a **built-in local HTTP server**
+and loads `index.html` from it. This is required for modern frontend builds:
+
+- ES modules (`<script type="module">`) and `crossorigin` are blocked on
+  `file://` by CORS — served over HTTP they work normally.
+- `fetch()`, dynamic `import()`, `new Worker(URL.createObjectURL(...))` and
+  relative asset paths all resolve against the local server.
+- Correct MIME types are returned for `.js`, `.css`, `.html`, `.json`, `.svg`,
+  `.webp`, `.png`, `.mp3`, `.wav`, `.woff2`, `.wasm`, etc.
+- External `https://` requests from the page go directly through WebKit with
+  normal browser CORS rules.
+- Directory traversal outside the served root is rejected.
+
+Single `.html` files are served the same way (their parent directory becomes
+the web root), so they also support modules and fetch.
+
+The `lofi-engine-frontend-dist/` directory in this repo is a real Vite build
+used for testing. It renders fully and its controls respond to clicks.
+
+Every frame lwall also sets `window.lwallData` (system info JSON) and calls
+`onframe()` if defined. Pages may ignore it entirely.
+
+## Project layout
+
+```
+src/
+  main.c              CLI, main loop, backend/plugin wiring
+  lwall.h             shared types and interfaces (incl. LwallInput)
+  draw.c              font scaling and buffer metadata
+  plugin.c            plugin dispatch (file / directory), input dispatch
+  plugin_lua.c        Lua `bw` drawing API + on_input callback
+  plugin_web.c        WebKitGTK, local HTTP server, JSON injection, GDK input
+  backend_wayland.c   layer-shell surface, SHM, wl_seat pointer/keyboard
+  backend_x11.c       override-redirect window, pixmaps, X input events
+plugins/              Lua plugins
+demo.html             interactive HTML/CSS/JS example
+lofi-engine-frontend-dist/  sample frontend dist
+build-lwall.sh        build script
+```
+
+## Lua plugins
+
+Define `on_frame()`; draw with the global `bw` table:
+
+```lua
+function on_frame()
+  bw.clear(0x101014)
+  bw.text('hello', 20, 40, 0x4dd0e1, bw.font_size, true)
+  bw.bar(20, 60, 200, 12, 0.5, 0x7ee787, 0x000000)
+end
+```
+
+API: `bw.width`, `bw.height`, `bw.font_size`, `bw.font_scale`, `bw.mouse_x`,
+`bw.mouse_y`, `bw.mouse_down`, `bw.clear`, `bw.box`, `bw.roundbox`, `bw.line`,
+`bw.circle`, `bw.gradient`, `bw.text`, `bw.bar`. Colors are `0xRRGGBB`
+integers. Text `y` is the baseline.
+
+For input, define `on_input(e)`:
+
+```lua
+function on_input(e)
+  if e.type == 'press' then
+    print(e.x, e.y, e.button)
+  elseif e.type == 'key_down' then
+    print(string.format('key 0x%x', e.key))
+  end
+end
+```
+
+`e.type` is `motion`, `press`, `release`, `scroll`, `key_down` or `key_up`;
+fields include `x`, `y`, `button`, `key`, `dx`, `dy`, `mods`.
+See `plugins/lwall-interactive.lua`.
+
+## HTML/CSS/JS plugins
+
+Write a normal HTML page or drop in a whole frontend dist. With interaction
+on, input events are converted to GDK events and delivered to WebKit, so
+ordinary DOM handlers (`onclick`, `addEventListener`, `<input>`, links, hover
+CSS) work as they do in a browser.
+
+`window.lwallData` fields: `width`, `height`, `font_scale`, `frame`, `time`,
+`date`, `cpu[]`, `cpu_total`, `mem{total,used,avail,cached,percent}`,
+`swap{total,used,percent}`, `load[]`, `net{rx,tx}`, `uptime`,
+`info{os,kernel,arch,cpu_model,gpu,shell,wm,term,ncpu}`.
+
+`-f` scales HTML plugins through the `--fs` CSS custom property, and body
+`font-size` is derived from it so `em`-based layouts scale as a whole.
+
+Boundaries: this is an interactive WebView wallpaper layer, not a full browser
+UI — no address bar, tabs, popup/new-window management, or media UI chrome.
