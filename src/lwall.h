@@ -81,7 +81,5 @@ gboolean x11_event(GIOChannel *src, GIOCondition cond, gpointer data);
 void x11_frame(void);
 void x11_flush(void);
 int x11_fd(void);
-void *x11_native_display(void);      // Xlib Display* (for GTK embedding)
-unsigned long x11_native_window(void); // host Window the web view reparents into
 
 #endif

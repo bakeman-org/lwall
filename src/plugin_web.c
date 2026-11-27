@@ -1,28 +1,20 @@
-// WebKit plugin: render any .html file or web dist directory as the
-// wallpaper. A local HTTP server (libsoup) serves the files so ES modules /
-// fetch / Workers work.
-//
-// Two render paths:
-//  - X11 (direct): the WebKit view lives in a real GTK window reparented as
-//    a child of lwall's override-redirect desktop window. WebKit composites
-//    with the GPU straight to the screen — no snapshots, no damage tracking,
-//    and the page receives real X pointer events. CPU matches a normal
-//    browser showing the same page.
-//  - Wayland (snapshot fallback): GTK3 has no layer-shell support, so the
-//    view stays offscreen and gets captured via get_snapshot() on damage.
+// Offscreen WebKit plugin: render any .html file or web dist directory into
+// the wallpaper surface via snapshot. A local HTTP server (libsoup) serves the
+// files so ES modules / fetch / Workers work. A generic document-start script
+// records every AudioContext and resumes them on the first user gesture; a
+// synthetic keyboard gesture (with a valid GdkDevice) is injected once after
+// load, so WebAudio pages are allowed to produce sound. No page-specific
+// logic lives here.
 #include "lwall.h"
 #include <gtk/gtk.h>
-#include <gdk/gdkx.h>
 #include <webkit2/webkit2.h>
+#include <jsc/jsc.h>
 #include <libsoup/soup.h>
-#include <X11/Xlib.h>
-#include <X11/Xatom.h>
 #include <stdio.h>
 #include <string.h>
 
 static GtkWidget *webwin;
 static GtkWidget *webview;
-static int direct_mode;
 static cairo_surface_t *pending;
 static int busy, loaded, frame_dirty;
 static int render_w, render_h;
@@ -48,6 +40,24 @@ static const char *AUDIO_UNLOCK_JS =
     "document.addEventListener('click',unlock,true);"
     "document.addEventListener('pointerdown',unlock,true);"
     "document.addEventListener('keydown',unlock,true);"
+    "})();";
+
+// TEMP diagnostic: record page errors + console.error into __lwallLogs so
+// web_init's delayed probe can dump them. Remove once PixiJS black screen
+// is fixed.
+static const char *DIAG_HOOK_JS =
+    "(function(){"
+    "window.__lwallLogs=[];"
+    "function log(t){if(window.__lwallLogs.length<50)"
+    "window.__lwallLogs.push(String(t).slice(0,200));}"
+    "window.addEventListener('error',function(e){"
+    "log('ERR:'+(e.message||'?')+' @'+(e.filename||'')+':'+e.lineno);});"
+    "window.addEventListener('unhandledrejection',function(e){"
+    "log('REJ:'+(e.reason&&e.reason.message||e.reason));});"
+    "var ce=console.error;"
+    "console.error=function(){"
+    "log('CERR:'+Array.prototype.join.call(arguments,' '));"
+    "ce.apply(console,arguments);};"
     "})();";
 
 // Damage detection (snapshot path only): DOM mutations, canvas draws, CSS
@@ -224,6 +234,44 @@ static void on_dirty(WebKitUserContentManager *ucm, WebKitJavascriptResult *r,
   page_dirty = 1;
 }
 
+// TEMP diagnostic probe: dump page logs, canvas list, and the WebGL backend
+// WebKit selected. Remove once PixiJS black screen is fixed.
+static void diag_report(GObject *src, GAsyncResult *res, gpointer data) {
+  (void)data;
+  GError *err = NULL;
+  JSCValue *v =
+      webkit_web_view_evaluate_javascript_finish(WEBKIT_WEB_VIEW(src), res, &err);
+  if (err) {
+    fprintf(stderr, "lwall[web][diag]: eval failed: %s\n", err->message);
+    g_error_free(err);
+    return;
+  }
+  if (!v) return;
+  char *s = jsc_value_to_string(v);
+  fprintf(stderr, "lwall[web][diag]: %s\n", s ? s : "?");
+  g_free(s);
+  g_object_unref(v);
+}
+
+static gboolean diag_probe(gpointer data) {
+  (void)data;
+  if (!webview) return FALSE;
+  const char *js =
+      "(function(){"
+      "var out={logs:(window.__lwallLogs||[]).slice(-12),canvases:[]};"
+      "document.querySelectorAll('canvas').forEach(function(c){"
+      "out.canvases.push(c.width+'x'+c.height);});"
+      "var t=document.createElement('canvas');t.width=64;t.height=64;"
+      "var g=t.getContext('webgl2')||t.getContext('webgl');"
+      "out.gl=g?(String(g.getParameter(g.RENDERER)).slice(0,60)+' / '+"
+      "String(g.getParameter(g.VERSION)).slice(0,40)):'NULL';"
+      "return JSON.stringify(out);"
+      "})()";
+  webkit_web_view_evaluate_javascript(WEBKIT_WEB_VIEW(webview), js, -1, NULL,
+                                      "lwall-diag", NULL, diag_report, NULL);
+  return FALSE;
+}
+
 static void on_load(WebKitWebView *v, WebKitLoadEvent ev, gpointer data) {
   (void)v; (void)data;
   if (ev == WEBKIT_LOAD_FINISHED) {
@@ -231,6 +279,8 @@ static void on_load(WebKitWebView *v, WebKitLoadEvent ev, gpointer data) {
     page_dirty = 1;  // ensure first frame is captured
     if (!audio_gesture_done)
       g_timeout_add(1500, inject_audio_gesture, NULL);
+    g_timeout_add(8000, diag_probe, NULL);   // TEMP diagnostic
+    g_timeout_add(25000, diag_probe, NULL);  // TEMP diagnostic (post-click)
   }
 }
 
@@ -281,7 +331,6 @@ static gboolean poll_snapshot(gpointer data) {
 static double snap_scale_x, snap_scale_y;
 
 static void web_render(cairo_t *cr) {
-  if (direct_mode) return;  // paints itself, nothing to composite
   if (frame_dirty && pending) {
     int sw = cairo_image_surface_get_width(pending);
     int sh = cairo_image_surface_get_height(pending);
@@ -299,20 +348,12 @@ static void web_render(cairo_t *cr) {
 }
 
 static int web_needs_frame(void) {
-  if (direct_mode) return 0;
   // Only commit a wallpaper frame when a fresh snapshot arrived (or while
   // waiting for the very first one). Static pages cost ~0 CPU afterwards.
   return frame_dirty || (!pending && loaded);
 }
 
 static void web_input(const LwallInput *ev) {
-  if (direct_mode) {
-    // Pointer events reach the web view natively through X (the embedded
-    // window is under the cursor); re-injecting them via GTK would double
-    // every click. Keyboard still needs the synthetic path because an
-    // override-redirect desktop window never gets X focus.
-    if (ev->type != LW_INPUT_KEY_DOWN && ev->type != LW_INPUT_KEY_UP) return;
-  }
   if (!webview || !gtk_widget_get_window(webview)) return;
   GdkWindow *win = gtk_widget_get_window(webview);
   guint32 t = gtk_get_current_event_time();
@@ -401,29 +442,24 @@ static int web_init(const char *path) {
     fprintf(stderr, "lwall[web]: GTK init failed\n");
     return -1;
   }
-  direct_mode = g_backend == BK_X11 && x11_native_display() &&
-                GDK_IS_X11_DISPLAY(gdk_display_get_default());
-  if (direct_mode) {
-    webwin = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-    gtk_window_set_decorated(GTK_WINDOW(webwin), FALSE);
-  } else {
-    webwin = gtk_offscreen_window_new();
-  }
+  webwin = gtk_offscreen_window_new();
   WebKitUserContentManager *ucm = webkit_user_content_manager_new();
   webkit_user_content_manager_add_script(
       ucm, webkit_user_script_new(AUDIO_UNLOCK_JS,
                                   WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
                                   WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
                                   NULL, NULL));
-  if (!direct_mode) {
-    webkit_user_content_manager_add_script(
-        ucm, webkit_user_script_new(DAMAGE_JS,
-                                    WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
-                                    WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
-                                    NULL, NULL));
-    webkit_user_content_manager_register_script_message_handler(ucm,
-                                                                "lwallDirty");
-  }
+  webkit_user_content_manager_add_script(
+      ucm, webkit_user_script_new(DIAG_HOOK_JS,
+                                  WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+                                  WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
+                                  NULL, NULL));
+  webkit_user_content_manager_add_script(
+      ucm, webkit_user_script_new(DAMAGE_JS,
+                                  WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+                                  WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
+                                  NULL, NULL));
+  webkit_user_content_manager_register_script_message_handler(ucm, "lwallDirty");
   if (g_throttle_raf) {
     char *raf_js = raf_throttle_js();
     webkit_user_content_manager_add_script(
@@ -432,10 +468,9 @@ static int web_init(const char *path) {
                                     NULL, NULL));
     g_free(raf_js);
   }
-  // Zoom: direct mode supports the native zoom level (applied via settings
-  // below); the offscreen snapshot path does not, so there it is emulated as
-  // CSS zoom on <html>.
-  if (!direct_mode && g_zoom != 1.0) {
+  // WebKitGTK's set_zoom_level() does not affect offscreen snapshots, so apply
+  // the zoom as a CSS style on <html> via a document-start script instead.
+  if (g_zoom != 1.0) {
     char *js = g_strdup_printf(
         "document.addEventListener('DOMContentLoaded',function(){"
         "document.documentElement.style.zoom='%f';"
@@ -457,42 +492,23 @@ static int web_init(const char *path) {
   webkit_settings_set_enable_webaudio(settings, TRUE);
   webkit_settings_set_media_playback_requires_user_gesture(settings, FALSE);
   webkit_settings_set_media_playback_allows_inline(settings, TRUE);
-  if (direct_mode) {
-    if (g_zoom != 1.0)
-      webkit_web_view_set_zoom_level(WEBKIT_WEB_VIEW(webview), g_zoom);
-    const char *accel = getenv("LWALL_WEB_ACCEL");
-    WebKitHardwareAccelerationPolicy policy =
-        WEBKIT_HARDWARE_ACCELERATION_POLICY_ON_DEMAND;
-    if (accel && !strcmp(accel, "always"))
-      policy = WEBKIT_HARDWARE_ACCELERATION_POLICY_ALWAYS;
-    else if (accel && !strcmp(accel, "never"))
-      policy = WEBKIT_HARDWARE_ACCELERATION_POLICY_NEVER;
-    webkit_settings_set_hardware_acceleration_policy(settings, policy);
-  } else {
-    // Offscreen GtkOffscreenWindow has no GL backend. Forcing accelerated
-    // compositing makes GDK abort with "backend does not support OpenGL",
-    // especially on large surfaces. Software rendering is also cheaper here.
-    webkit_settings_set_hardware_acceleration_policy(
-        settings, WEBKIT_HARDWARE_ACCELERATION_POLICY_NEVER);
-  }
+  // Offscreen GtkOffscreenWindow has no GL backend. Forcing accelerated
+  // compositing makes GDK abort with "backend does not support OpenGL",
+  // especially on large surfaces. Software rendering is also cheaper here.
+  webkit_settings_set_hardware_acceleration_policy(
+      settings, WEBKIT_HARDWARE_ACCELERATION_POLICY_NEVER);
 
   // Wallpaper pages are short-lived; minimize WebKit cache/process footprint.
   webkit_web_context_set_cache_model(webkit_web_view_get_context(
       WEBKIT_WEB_VIEW(webview)), WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER);
 
-  // Direct mode renders at native resolution (GPU handles the cost); the
-  // snapshot path scales down via --render-scale to cut rasterization work.
-  int vw, vh;
-  if (direct_mode) {
-    vw = buf_w;
-    vh = buf_h;
-  } else {
-    double rs = g_render_scale;
-    vw = (int)(buf_w * rs);
-    vh = (int)(buf_h * rs);
-    if (vw < 1) vw = 1;
-    if (vh < 1) vh = 1;
-  }
+  // Render at reduced resolution if user explicitly set --render-scale < 1.0.
+  // Default 1.0 = native resolution (crisp). Upscaling a small snapshot is a
+  // cheap cairo blit, but downscaling loses sharpness.
+  double rs = g_render_scale;
+  int vw = (int)(buf_w * rs), vh = (int)(buf_h * rs);
+  if (vw < 1) vw = 1;
+  if (vh < 1) vh = 1;
   render_w = vw;
   render_h = vh;
   gtk_widget_set_size_request(webview, vw, vh);
@@ -504,37 +520,7 @@ static int web_init(const char *path) {
     input_keyboard = gdk_seat_get_keyboard(gseat);
   }
   g_signal_connect(webview, "load-changed", G_CALLBACK(on_load), NULL);
-  if (direct_mode) {
-    // A normal top-level GTK window, like a browser: WebKit owns its own
-    // X window and composites straight to it. Mark it as a desktop window
-    // (override-redirect + _NET_WM_WINDOW_TYPE_DESKTOP) and lower it below
-    // normal windows. Reparenting into a custom host breaks WebKit's
-    // accelerated compositing (blank output), so it must stay top-level.
-    gtk_window_set_type_hint(GTK_WINDOW(webwin), GDK_WINDOW_TYPE_HINT_DESKTOP);
-    gtk_window_move(GTK_WINDOW(webwin), g_x, g_y);
-    gtk_widget_realize(webwin);
-    GdkWindow *gw = gtk_widget_get_window(webwin);
-    Display *xd = x11_native_display();
-    Window xid = GDK_WINDOW_XID(gw);
-    XSetWindowAttributes swa;
-    memset(&swa, 0, sizeof(swa));
-    swa.override_redirect = True;
-    XChangeWindowAttributes(xd, xid, CWOverrideRedirect, &swa);
-    Atom wm_type = XInternAtom(xd, "_NET_WM_WINDOW_TYPE", False);
-    Atom wm_desk = XInternAtom(xd, "_NET_WM_WINDOW_TYPE_DESKTOP", False);
-    XChangeProperty(xd, xid, wm_type, XA_ATOM, 32, PropModeReplace,
-                    (unsigned char *)&wm_desk, 1);
-    XMoveResizeWindow(xd, xid, g_x, g_y, vw, vh);
-    if (g_layer >= LAYER_TOP)
-      XRaiseWindow(xd, xid);
-    else
-      XLowerWindow(xd, xid);
-    XSync(xd, False);
-    fprintf(stderr, "lwall[web]: direct X11 window 0x%lx (%dx%d+%d+%d)\n",
-            (unsigned long)xid, vw, vh, g_x, g_y);
-  } else {
-    poll_source = g_timeout_add(g_interval, poll_snapshot, NULL);
-  }
+  poll_source = g_timeout_add(g_interval, poll_snapshot, NULL);
   gtk_widget_show_all(webwin);
   fprintf(stderr, "lwall[web]: loading %s (render %dx%d%s%s)\n", uri, vw, vh,
           g_throttle_raf ? ", rAF-throttled" : "", g_keys ? ", keys" : "");
@@ -549,7 +535,6 @@ static void web_shutdown(void) {
   pending = NULL;
   webview = NULL;
   webwin = NULL;
-  direct_mode = 0;
   input_pointer = NULL;
   input_keyboard = NULL;
   audio_gesture_done = 0;
@@ -565,7 +550,7 @@ static void web_shutdown(void) {
 }
 
 const LwallPlugin *lwall_plugin_web(void) {
-  static const LwallPlugin p = {"html/css/js", 1, web_init, web_render,
+  static const LwallPlugin p = {"html/css/js", 0, web_init, web_render,
                                 web_needs_frame, web_input, web_shutdown};
   return &p;
 }

@@ -111,13 +111,6 @@ int x11_setup(void) {
   buf_w = w;
   buf_h = h;
 
-  // A plugin that owns its window (on-screen WebKit) does not need lwall's
-  // software framebuffer or host window: the web view is a real X window.
-  if (g_plugin && g_plugin->own_window) {
-    XFlush(xdpy);
-    return 0;
-  }
-
   XSetWindowAttributes swa;
   memset(&swa, 0, sizeof(swa));
   swa.override_redirect = True;
@@ -152,7 +145,6 @@ int x11_setup(void) {
 
 int x11_buffers(void) {
   if (buf_w <= 0 || buf_h <= 0) return -1;
-  if (g_plugin && g_plugin->own_window) return 0;
   int depth = DefaultDepth(xdpy, xscr);
   if (depth < 24) {
     fprintf(stderr, "lwall: unsupported visual depth %d (need 24/32)\n", depth);
@@ -184,6 +176,3 @@ int x11_buffers(void) {
 void x11_flush(void) { XFlush(xdpy); }
 
 int x11_fd(void) { return ConnectionNumber(xdpy); }
-
-void *x11_native_display(void) { return xdpy; }
-unsigned long x11_native_window(void) { return xwin; }
