@@ -188,8 +188,30 @@ static void serve_file(SoupServer *server, SoupServerMessage *msg,
     return;
   }
   const char *mime = mime_for(canonical);
+  // Cache aggressively: assets are served from a local dist that doesn't
+  // change while lwall runs. Without this WebKit re-fetches large PNG/MP3
+  // files on reload and asset loads become visibly slow.
+  GFile *gf = g_file_new_for_path(canonical);
+  GFileInfo *info = g_file_query_info(
+      gf, G_FILE_ATTRIBUTE_TIME_MODIFIED "," G_FILE_ATTRIBUTE_STANDARD_SIZE,
+      G_FILE_QUERY_INFO_NONE, NULL, NULL);
+  if (info) {
+    guint64 mtime = g_file_info_get_attribute_uint64(
+        info, G_FILE_ATTRIBUTE_TIME_MODIFIED);
+    char *etag = g_strdup_printf("\"%llu-%llu\"", (unsigned long long)mtime,
+                                 (unsigned long long)len);
+    SoupMessageHeaders *hdrs =
+        soup_server_message_get_response_headers(msg);
+    soup_message_headers_append(hdrs, "Cache-Control",
+                                "public, max-age=86400");
+    soup_message_headers_append(hdrs, "ETag", etag);
+    soup_server_message_set_status(msg, SOUP_STATUS_OK, NULL);
+    g_free(etag);
+    g_object_unref(info);
+  }
+  g_object_unref(gf);
   soup_server_message_set_response(msg, mime, SOUP_MEMORY_TAKE, content, len);
-  soup_server_message_set_status(msg, SOUP_STATUS_OK, NULL);
+  if (!info) soup_server_message_set_status(msg, SOUP_STATUS_OK, NULL);
   LW_VLOG("lwall[web]: 200 %s (%zu bytes, %s)\n", rel, len, mime);
   g_free(canonical);
   g_free(decoded);
@@ -402,6 +424,42 @@ static int web_needs_frame(void) {
 
 static void web_input(const LwallInput *ev) {
   if (!webview || !gtk_widget_get_window(webview)) return;
+  // Browser-like navigation: Alt+Left/Right or mouse buttons 8/9
+  // (works even when a page has no visible prev/next links).
+  if (g_nav) {
+    if (ev->type == LW_INPUT_KEY_DOWN && (ev->mods & GDK_MOD1_MASK)) {
+      if (ev->key == GDK_KEY_Left) {
+        LW_VLOG("lwall[web]: nav back\n");
+        webkit_web_view_go_back(WEBKIT_WEB_VIEW(webview));
+        return;
+      }
+      if (ev->key == GDK_KEY_Right) {
+        LW_VLOG("lwall[web]: nav forward\n");
+        webkit_web_view_go_forward(WEBKIT_WEB_VIEW(webview));
+        return;
+      }
+    }
+    if (ev->type == LW_INPUT_PRESS && (ev->button == 8 || ev->button == 9)) {
+      LW_VLOG("lwall[web]: nav %s\n", ev->button == 8 ? "back" : "forward");
+      if (ev->button == 8) webkit_web_view_go_back(WEBKIT_WEB_VIEW(webview));
+      else webkit_web_view_go_forward(WEBKIT_WEB_VIEW(webview));
+      return;
+    }
+  }
+  // Browser-like refresh/stop: F5 or Ctrl+R reloads, Escape stops loading.
+  if (ev->type == LW_INPUT_KEY_DOWN) {
+    if (ev->key == GDK_KEY_F5 ||
+        (ev->key == GDK_KEY_r && (ev->mods & GDK_CONTROL_MASK))) {
+      LW_VLOG("lwall[web]: page reload\n");
+      webkit_web_view_reload(WEBKIT_WEB_VIEW(webview));
+      return;
+    }
+    if (ev->key == GDK_KEY_Escape) {
+      LW_VLOG("lwall[web]: page stop\n");
+      webkit_web_view_stop_loading(WEBKIT_WEB_VIEW(webview));
+      return;
+    }
+  }
   GdkWindow *win = gtk_widget_get_window(webview);
   guint32 t = gtk_get_current_event_time();
   GdkEvent *ge = NULL;

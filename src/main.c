@@ -14,6 +14,7 @@ int g_backend = BK_WAYLAND;
 int g_interval = 1000 / 30;  // 30fps: browser-smooth, sustainable for wallpaper
 int g_interactive = 1;
 int g_keys = 0;             // --keys: forward keyboard events to the web page
+int g_nav = 1;              // --no-nav: disable browser-style back/forward
 double g_zoom = 1.0;
 double g_render_scale = 0.75; // 0.75 = 75% native (good CPU savings, minor blur)
 int g_throttle_raf = 1;      // ON: gate page rAF to wallpaper fps (big CPU win)
@@ -58,6 +59,8 @@ static void usage(void) {
       "      --keys            Forward keyboard events to the web page\n"
       "                       (space, arrows, etc. e.g. to trigger playback)\n"
       "      --no-throttle-raf Disable rAF throttling (unthrottled 60fps page anim)\n"
+      "      --no-nav          Disable browser-style back/forward navigation\n"
+      "                       (Alt+Left/Right or mouse buttons 8/9)\n"
       "  -V, --verbose        Verbose logs: config, input, HTTP, snapshots,\n"
       "                       page errors and WebGL diagnostics\n"
       "                       (also enabled by LWALL_VERBOSE=1)\n"
@@ -196,6 +199,8 @@ int main(int argc, char **argv) {
       g_throttle_raf = 0;
     } else if (!strcmp(argv[i], "--keys")) {
       g_keys = 1;
+    } else if (!strcmp(argv[i], "--no-nav")) {
+      g_nav = 0;
     } else if (!strcmp(argv[i], "-V") || !strcmp(argv[i], "--verbose")) {
       g_verbose = 1;
     } else {
