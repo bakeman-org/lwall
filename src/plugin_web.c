@@ -24,6 +24,7 @@ static int audio_gesture_done;
 static int page_dirty;
 static GdkDevice *input_pointer, *input_keyboard;
 static gint64 snapshot_start;
+static gboolean poll_snapshot(gpointer data);
 
 static const char *AUDIO_UNLOCK_JS =
     "(function(){"
@@ -323,6 +324,7 @@ static void on_load(WebKitWebView *v, WebKitLoadEvent ev, gpointer data) {
   if (ev == WEBKIT_LOAD_FINISHED) {
     loaded = 1;
     fprintf(stderr, "lwall[web]: page loaded %s\n", uri ? uri : "-");
+    poll_snapshot(NULL);  // don't wait a full interval for the first frame
     if (!audio_gesture_done)
       g_timeout_add(1500, inject_audio_gesture, NULL);
     if (g_verbose) {
@@ -541,6 +543,11 @@ static void web_input(const LwallInput *ev) {
 }
 
 static int web_init(const char *path) {
+  busy = 0;
+  loaded = 0;
+  frame_dirty = 0;
+  page_dirty = 0;
+  snapshot_watchdog = 0;
   char *abs = g_canonicalize_filename(path, NULL);
   char *uri = NULL;
   if (g_file_test(abs, G_FILE_TEST_IS_DIR)) {
@@ -649,6 +656,7 @@ static int web_init(const char *path) {
   g_signal_connect(webview, "load-failed", G_CALLBACK(on_load_failed), NULL);
   poll_source = g_timeout_add(g_interval, poll_snapshot, NULL);
   gtk_widget_show_all(webwin);
+  gtk_widget_realize(webview);
   fprintf(stderr, "lwall[web]: loading %s (render %dx%d%s%s)\n", uri, vw, vh,
           g_throttle_raf ? ", rAF-throttled" : "", g_keys ? ", keys" : "");
   webkit_web_view_load_uri(WEBKIT_WEB_VIEW(webview), uri);
@@ -659,14 +667,21 @@ static int web_init(const char *path) {
 static void web_shutdown(void) {
   LW_VLOG("lwall[web]: shutdown\n");
   if (poll_source) { g_source_remove(poll_source); poll_source = 0; }
+  if (snapshot_watchdog) {
+    g_source_remove(snapshot_watchdog);
+    snapshot_watchdog = 0;
+  }
   if (pending) cairo_surface_destroy(pending);
   pending = NULL;
+  if (webwin) gtk_widget_destroy(webwin);
   webview = NULL;
   webwin = NULL;
   input_pointer = NULL;
   input_keyboard = NULL;
   audio_gesture_done = 0;
   loaded = 0;
+  busy = 0;
+  page_dirty = 0;
   frame_dirty = 0;
   if (http_server) {
     soup_server_disconnect(http_server);
@@ -677,8 +692,49 @@ static void web_shutdown(void) {
   www_root = NULL;
 }
 
+static int web_control(const char *cmd) {
+  if (!strcmp(cmd, "activate")) {
+    page_dirty = 1;
+    frame_dirty = 1;
+    return 0;
+  }
+  if (!strncmp(cmd, "script ", 7)) {
+    const char *path = cmd + 7;
+    if (!*path) return -1;
+    LW_VLOG("lwall[web]: IPC switch script to %s\n", path);
+    web_shutdown();
+    return web_init(path);
+  }
+  if (!webview) return -1;
+  if (!strcmp(cmd, "back") || !strcmp(cmd, "prev")) {
+    if (!webkit_web_view_can_go_back(WEBKIT_WEB_VIEW(webview))) return 1;
+    LW_VLOG("lwall[web]: IPC navigate back\n");
+    webkit_web_view_go_back(WEBKIT_WEB_VIEW(webview));
+    return 0;
+  }
+  if (!strcmp(cmd, "forward") || !strcmp(cmd, "next")) {
+    if (!webkit_web_view_can_go_forward(WEBKIT_WEB_VIEW(webview))) return 1;
+    LW_VLOG("lwall[web]: IPC navigate forward\n");
+    webkit_web_view_go_forward(WEBKIT_WEB_VIEW(webview));
+    return 0;
+  }
+  if (!strcmp(cmd, "reload") || !strcmp(cmd, "refresh")) {
+    LW_VLOG("lwall[web]: IPC reload\n");
+    webkit_web_view_reload(WEBKIT_WEB_VIEW(webview));
+    return 0;
+  }
+  if (!strcmp(cmd, "stop")) {
+    LW_VLOG("lwall[web]: IPC stop\n");
+    webkit_web_view_stop_loading(WEBKIT_WEB_VIEW(webview));
+    page_dirty = 1;
+    return 0;
+  }
+  return 2;
+}
+
 const LwallPlugin *lwall_plugin_web(void) {
   static const LwallPlugin p = {"html/css/js", 0, web_init, web_render,
-                                web_needs_frame, web_input, web_shutdown};
+                                web_needs_frame, web_input, web_control,
+                                web_shutdown};
   return &p;
 }

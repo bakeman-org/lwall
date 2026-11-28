@@ -2,19 +2,141 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 
 static Display *xdpy;
 static int xscr;
+static Window root_win;
 static Window xwin;
 static Pixmap xpix[2];
 static GC xgc;
 static XImage *ximg;
+static Pixmap shown_pix;
 static int xcur;
 static uint8_t *xdata;
 static int xdestroyed;
+static Atom atom_root_pmap;
+static Atom atom_esetroot_pmap;
+static int refreshing_root;
+static Pixmap orig_pmap;
+static int have_orig_pmap;
+static unsigned long orig_pixel;
+static int have_orig_pixel;
+static void set_root_pixmap(Pixmap p);
+
+static const char *root_owner_path(void) {
+  static char path[128];
+  snprintf(path, sizeof(path), "/tmp/lwall-%u-root-owner", (unsigned)getuid());
+  return path;
+}
+
+static void write_root_owner(void) {
+  if (g_workspace <= 0) return;
+  const char *path = root_owner_path();
+  char tmp[160];
+  snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid());
+  FILE *f = fopen(tmp, "w");
+  if (!f) return;
+  fprintf(f, "%d\n", g_workspace);
+  fclose(f);
+  rename(tmp, path);
+}
+
+static gboolean root_owner_is_self(void) {
+  if (g_workspace <= 0) return FALSE;
+  FILE *f = fopen(root_owner_path(), "r");
+  if (!f) return FALSE;
+  int owner = 0;
+  if (fscanf(f, "%d", &owner) != 1) owner = 0;
+  fclose(f);
+  return owner == g_workspace;
+}
+
+static void remove_root_owner(void) {
+  if (g_workspace <= 0) return;
+  if (root_owner_is_self()) unlink(root_owner_path());
+}
+
+static void restore_root_background(void) {
+  if (!xdpy || !root_win) return;
+  if (have_orig_pmap && orig_pmap != None) {
+    XSetWindowBackgroundPixmap(xdpy, root_win, orig_pmap);
+    set_root_pixmap(orig_pmap);
+  } else if (have_orig_pixel) {
+    XSetWindowBackground(xdpy, root_win, orig_pixel);
+    XDeleteProperty(xdpy, root_win, atom_root_pmap);
+    XDeleteProperty(xdpy, root_win, atom_esetroot_pmap);
+  }
+  XClearWindow(xdpy, root_win);
+  XFlush(xdpy);
+}
+
+static gboolean release_root_timeout(gpointer data) {
+  (void)data;
+  if (g_workspace > 0 && !g_workspace_active && root_owner_is_self()) {
+    LW_VLOG("lwall[x11]: 释放 workspace %d 的 root 背景\n", g_workspace);
+    restore_root_background();
+    remove_root_owner();
+  }
+  return FALSE;
+}
+
+void x11_release_root_delayed(void) {
+  if (g_workspace <= 0) return;
+  g_timeout_add(150, release_root_timeout, NULL);
+}
+
+static void set_root_pixmap(Pixmap p) {
+  XChangeProperty(xdpy, root_win, atom_root_pmap, XA_PIXMAP, 32,
+                  PropModeReplace, (unsigned char *)&p, 1);
+  XChangeProperty(xdpy, root_win, atom_esetroot_pmap, XA_PIXMAP, 32,
+                  PropModeReplace, (unsigned char *)&p, 1);
+}
+
+void x11_refresh_root(void) {
+  if (g_workspace > 0 && !g_workspace_active) return;
+  if (!xdpy || !root_win || shown_pix == None || refreshing_root) return;
+  refreshing_root = 1;
+  XSetWindowBackgroundPixmap(xdpy, root_win, shown_pix);
+  XClearWindow(xdpy, root_win);
+  write_root_owner();
+  XFlush(xdpy);
+  refreshing_root = 0;
+}
+
+gboolean x11_refresh_timeout(gpointer data) {
+  (void)data;
+  x11_refresh_root();
+  return TRUE;
+}
+
+void x11_set_workspace_visible(gboolean visible) {
+  if (!xdpy || !xwin) return;
+  if (visible) {
+    XMapWindow(xdpy, xwin);
+    if (g_layer >= LAYER_TOP) XRaiseWindow(xdpy, xwin);
+    else XLowerWindow(xdpy, xwin);
+  } else {
+    XUnmapWindow(xdpy, xwin);
+  }
+  XFlush(xdpy);
+  LW_VLOG("lwall[x11]: workspace window %s\n", visible ? "显示" : "隐藏");
+}
+
+static Window event_window(const XEvent *ev) {
+  switch (ev->type) {
+    case Expose: return ev->xexpose.window;
+    case MapNotify: return ev->xmap.window;
+    case UnmapNotify: return ev->xunmap.window;
+    case ConfigureNotify: return ev->xconfigure.window;
+    case PropertyNotify: return ev->xproperty.window;
+    case DestroyNotify: return ev->xdestroywindow.window;
+    default: return None;
+  }
+}
 
 gboolean x11_event(GIOChannel *src, GIOCondition cond, gpointer data) {
   (void)src; (void)data;
@@ -25,7 +147,21 @@ gboolean x11_event(GIOChannel *src, GIOCondition cond, gpointer data) {
   while (XPending(xdpy)) {
     XEvent ev;
     XNextEvent(xdpy, &ev);
-    if (ev.type == DestroyNotify ||
+    if (event_window(&ev) == root_win) {
+      // Our own XClearWindow/XChangeProperty generates root Expose/Property
+      // events. Repainting on those would recurse forever and starve WebKit.
+      if (ev.type == Expose) continue;
+      if (ev.type == PropertyNotify &&
+          (ev.xproperty.atom == atom_root_pmap ||
+           ev.xproperty.atom == atom_esetroot_pmap))
+        continue;
+      if (ev.type == MapNotify || ev.type == UnmapNotify ||
+          ev.type == ConfigureNotify || ev.type == PropertyNotify) {
+        x11_refresh_root();
+        continue;
+      }
+    }
+    if ((ev.type == DestroyNotify && event_window(&ev) == xwin) ||
         (ev.type == ClientMessage &&
          (Atom)ev.xclient.data.l[0] ==
              XInternAtom(xdpy, "WM_DELETE_WINDOW", False))) {
@@ -34,8 +170,9 @@ gboolean x11_event(GIOChannel *src, GIOCondition cond, gpointer data) {
       if (loop) g_main_loop_quit(loop);
       return FALSE;
     }
-    if (ev.type == Expose) {
-      XCopyArea(xdpy, xpix[xcur], xwin, xgc, 0, 0, buf_w, buf_h, 0, 0);
+    if (ev.type == Expose && event_window(&ev) == xwin) {
+      if (shown_pix)
+        XCopyArea(xdpy, shown_pix, xwin, xgc, 0, 0, buf_w, buf_h, 0, 0);
       XFlush(xdpy);
       continue;
     }
@@ -76,22 +213,57 @@ gboolean x11_event(GIOChannel *src, GIOCondition cond, gpointer data) {
 
 void x11_frame(void) {
   if (xdestroyed) return;
+  if (g_workspace > 0 && !g_workspace_active) return;
   cairo_t *cr = cairo_create(csurf[xcur]);
   if (g_plugin) g_plugin->render(cr);
   cairo_destroy(cr);
   XPutImage(xdpy, xpix[xcur], xgc, ximg, 0, xcur * buf_h, 0, 0, buf_w, buf_h);
   XCopyArea(xdpy, xpix[xcur], xwin, xgc, 0, 0, buf_w, buf_h, 0, 0);
-  LW_VLOG("lwall[x11]: commit frame via pixmap %d\n", xcur);
+  // i3 ignores _NET_WM_WINDOW_TYPE_DESKTOP; painting the root background as
+  // well keeps the wallpaper visible when i3 restacks or creates windows.
+  shown_pix = xpix[xcur];
+  XSetWindowBackgroundPixmap(xdpy, root_win, shown_pix);
+  XClearWindow(xdpy, root_win);
+  set_root_pixmap(shown_pix);
+  write_root_owner();
+  LW_VLOG("lwall[x11]: commit frame via pixmap %d (root background)\n", xcur);
   xcur ^= 1;
 }
 
 void x11_cleanup(void) {
+  if (xdpy && root_win) {
+    if (g_workspace > 0 && root_owner_is_self()) {
+      restore_root_background();
+      remove_root_owner();
+    } else {
+      XDeleteProperty(xdpy, root_win, atom_root_pmap);
+      XDeleteProperty(xdpy, root_win, atom_esetroot_pmap);
+      XSetWindowBackgroundPixmap(xdpy, root_win, None);
+      XClearWindow(xdpy, root_win);
+    }
+  }
   for (int i = 0; i < 2; i++)
     if (xpix[i]) { XFreePixmap(xdpy, xpix[i]); xpix[i] = None; }
+  shown_pix = None;
   if (ximg) { XDestroyImage(ximg); ximg = NULL; xdata = NULL; }
   if (xgc) { XFreeGC(xdpy, xgc); xgc = NULL; }
   if (xwin) { XDestroyWindow(xdpy, xwin); xwin = None; }
   if (xdpy) { XCloseDisplay(xdpy); xdpy = NULL; }
+}
+
+static Pixmap read_root_pixmap(Atom atom) {
+  Atom type = None;
+  int format = 0;
+  unsigned long nitems = 0, after = 0;
+  unsigned char *data = NULL;
+  if (XGetWindowProperty(xdpy, root_win, atom, 0, 1, False, XA_PIXMAP,
+                         &type, &format, &nitems, &after, &data) != Success)
+    return None;
+  Pixmap p = None;
+  if (type == XA_PIXMAP && format == 32 && nitems >= 1 && data)
+    p = (Pixmap)((unsigned long *)data)[0];
+  if (data) XFree(data);
+  return p;
 }
 
 int x11_setup(void) {
@@ -101,7 +273,26 @@ int x11_setup(void) {
     return -1;
   }
   xscr = DefaultScreen(xdpy);
-  Window root = DefaultRootWindow(xdpy);
+  root_win = DefaultRootWindow(xdpy);
+  atom_root_pmap = XInternAtom(xdpy, "_XROOTPMAP_ID", False);
+  atom_esetroot_pmap = XInternAtom(xdpy, "ESETROOT_PMAP_ID", False);
+  if (g_workspace > 0 &&
+      g_file_test(root_owner_path(), G_FILE_TEST_EXISTS)) {
+    // 已有 lwall 背景所有权记录时，当前 root pmap 很可能是旧 lwall 留下的；
+    // 不能把它当成“原始背景”，否则离开 workspace 后又会恢复成旧壁纸。
+    orig_pmap = None;
+    have_orig_pmap = 0;
+    LW_VLOG("lwall[x11]: 忽略旧 lwall root 背景，不保存为原始背景\n");
+  } else {
+    orig_pmap = read_root_pixmap(atom_root_pmap);
+    if (orig_pmap == None) orig_pmap = read_root_pixmap(atom_esetroot_pmap);
+    have_orig_pmap = orig_pmap != None;
+  }
+  orig_pixel = BlackPixel(xdpy, xscr);
+  have_orig_pixel = 1;
+  Window root = root_win;
+  XSelectInput(xdpy, root_win,
+               ExposureMask | StructureNotifyMask | PropertyChangeMask);
   int w, h, x, y;
   if (g_w > 0 && g_h > 0) {
     w = g_w; h = g_h; x = g_x; y = g_y;
@@ -138,11 +329,13 @@ int x11_setup(void) {
                   (unsigned char *)&wm_desk, 1);
   xgc = XCreateGC(xdpy, xwin, 0, NULL);
   XSelectInput(xdpy, xwin, swa.event_mask);
-  XMapWindow(xdpy, xwin);
-  if (g_layer >= LAYER_TOP)
-    XRaiseWindow(xdpy, xwin);
-  else
-    XLowerWindow(xdpy, xwin);
+  if (g_workspace == 0) {
+    XMapWindow(xdpy, xwin);
+    if (g_layer >= LAYER_TOP)
+      XRaiseWindow(xdpy, xwin);
+    else
+      XLowerWindow(xdpy, xwin);
+  }
   XFlush(xdpy);
   return 0;
 }
@@ -176,6 +369,7 @@ int x11_buffers(void) {
         buf_h, buf_stride);
   }
   xcur = 0;
+  shown_pix = xpix[0];
   return 0;
 }
 

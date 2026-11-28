@@ -251,6 +251,6 @@ static void lua_shutdown(void) {
 
 const LwallPlugin *lwall_plugin_lua(void) {
   static const LwallPlugin p = {"lua", 0, lua_init, lua_render, NULL, lua_input,
-                                lua_shutdown};
+                                NULL, lua_shutdown};
   return &p;
 }

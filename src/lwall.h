@@ -44,6 +44,8 @@ extern int g_interactive;
 extern int g_keys;
 extern int g_nav;
 extern int g_global_keys;
+extern int g_workspace;
+extern int g_workspace_active;
 extern double g_zoom;
 extern double g_render_scale;
 extern int g_throttle_raf;
@@ -61,6 +63,7 @@ typedef struct {
   void (*render)(cairo_t *cr);
   int (*needs_frame)(void);  // optional: return 0 to skip this tick entirely
   void (*input)(const LwallInput *ev);
+  int (*control)(const char *cmd);  // optional IPC command
   void (*shutdown)(void);
 } LwallPlugin;
 
@@ -80,6 +83,10 @@ void wl_frame(void);
 void wl_flush(void);
 int wl_fd(void);
 
+void x11_refresh_root(void);
+void x11_set_workspace_visible(gboolean visible);
+void x11_release_root_delayed(void);
+gboolean x11_refresh_timeout(gpointer data);
 int x11_setup(void);
 int x11_buffers(void);
 void x11_cleanup(void);

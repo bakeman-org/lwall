@@ -12,6 +12,7 @@
 #include <libevdev-1.0/libevdev/libevdev.h>
 #include <linux/input.h>
 #include <dirent.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
@@ -43,6 +44,7 @@ static void dispatch_key(unsigned keysym, unsigned m) {
   in.type = LW_INPUT_KEY_DOWN;
   in.key = keysym;
   in.mods = m;
+  LW_VLOG("lwall[global-keys]: dispatch key=0x%x mods=0x%x\n", keysym, m);
   lwall_dispatch_input(&in);
 }
 
@@ -60,6 +62,8 @@ static gboolean on_evdev_ready(GIOChannel *ch, GIOCondition cond,
     if (ev.type != EV_KEY) continue;
     if (ev.value == 2) continue;  // ignore autorepeat
     update_mods(ev.code, ev.value);
+    LW_VLOG("lwall[global-keys]: EV_KEY code=%u value=%d mods=0x%x\n",
+            ev.code, ev.value, mods);
     if (!ev.value) continue;
     if (ev.code == KEY_LEFT && (mods & LW_MOD_ALT)) {
       dispatch_key(GDK_KEY_Left, LW_MOD_ALT);
@@ -73,12 +77,18 @@ static gboolean on_evdev_ready(GIOChannel *ch, GIOCondition cond,
       dispatch_key(GDK_KEY_Escape, 0);
     }
   }
+  if (rc != -EAGAIN && rc < 0)
+    fprintf(stderr, "lwall[global-keys]: read error %d\n", rc);
   return TRUE;
 }
 
 static void add_device(const char *path) {
   int fd = open(path, O_RDONLY | O_NONBLOCK);
-  if (fd < 0) return;
+  if (fd < 0) {
+    LW_VLOG("lwall[global-keys]: open %s failed (%s)\n", path,
+            strerror(errno));
+    return;
+  }
   struct libevdev *dev = NULL;
   if (libevdev_new_from_fd(fd, &dev) < 0) {
     close(fd);
@@ -100,13 +110,27 @@ int global_keys_init(void) {
   DIR *dir = opendir("/dev/input");
   if (!dir) return -1;
   struct dirent *ent;
+  int watched = 0;
   while ((ent = readdir(dir))) {
     if (strncmp(ent->d_name, "event", 5) != 0) continue;
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "/dev/input/%s", ent->d_name);
     add_device(path);
+    watched++;
   }
   closedir(dir);
-  fprintf(stderr, "lwall: global keys enabled (libevdev)\n");
+  if (!watched) return -1;
+  fprintf(stderr, "lwall: global keys enabled (libevdev, %d devices)\n",
+          watched);
   return 0;
+}
+
+void global_keys_test(const char *key) {
+  if (!key) return;
+  if (!strcmp(key, "alt+left")) dispatch_key(GDK_KEY_Left, LW_MOD_ALT);
+  else if (!strcmp(key, "alt+right")) dispatch_key(GDK_KEY_Right, LW_MOD_ALT);
+  else if (!strcmp(key, "ctrl+r")) dispatch_key(GDK_KEY_r, LW_MOD_CTRL);
+  else if (!strcmp(key, "f5")) dispatch_key(GDK_KEY_F5, 0);
+  else if (!strcmp(key, "esc")) dispatch_key(GDK_KEY_Escape, 0);
+  else fprintf(stderr, "lwall: unknown test key '%s'\n", key);
 }

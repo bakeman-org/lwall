@@ -8,5 +8,6 @@
 #include <glib.h>
 
 int global_keys_init(void);
+void global_keys_test(const char *key);
 
 #endif
